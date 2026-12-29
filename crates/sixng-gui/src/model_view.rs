@@ -27119,7 +27119,7 @@ mod vehicle_lamp_tests {
             assert!(prim["indices"].is_number(), "triangle mesh must be indexed");
             assert_ne!(prim["mode"].as_u64(), Some(3), "must not be LINE_STRIP");
             if style == HairMeshStyle::Cards {
-                assert_eq!(doc["materials"][0]["alphaMode"], "MASK");
+                assert_eq!(doc["materials"][0]["alphaMode"], "BLEND");
                 assert!(prim["attributes"]["TEXCOORD_0"].is_number(), "cards must carry TEXCOORD_0");
                 assert!(prim["attributes"]["TANGENT"].is_number(), "cards must carry TANGENT");
                 let imgs = doc["images"].as_array().expect("cards GLB must embed atlas images");
