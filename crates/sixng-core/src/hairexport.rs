@@ -1658,8 +1658,7 @@ pub fn ribbons_glb_with_options(
                 "normal": kind.normal_uri(),
                 "columns": kind.columns(),
                 "resolution": kind.resolution(),
-                "alpha_mode": "MASK",
-                "alpha_cutoff": kind.alpha_cutoff(),
+                "alpha_mode": "BLEND",
                 "color_baked": bake_card_color,
                 "embedded": true,
             }));
@@ -1669,8 +1668,7 @@ pub fn ribbons_glb_with_options(
                 normal_uri: Some(kind.normal_uri().into()),
                 gltf: json!({
                     "doubleSided": true,
-                    "alphaMode": "MASK",
-                    "alphaCutoff": kind.alpha_cutoff(),
+                    "alphaMode": "BLEND",
                     "pbrMetallicRoughness": {
                         "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
                         "metallicFactor": 0.0,
@@ -1697,9 +1695,26 @@ pub fn ribbons_glb_with_options(
             obj.insert("hair_card_atlases".into(), json!(atlas_meta));
             obj.insert("hair_card_color_baked".into(), json!(bake_card_color));
         }
-        let groups: Vec<crate::gltf::NodeGroup> = prims
+        // Order card groups inner-to-outer for consistent `alphaMode: "BLEND"`
+        // draw order in real-time viewers (e.g. Blender EEVEE where co-origin
+        // skinned meshes draw in glTF node order): skin-flush facial hair
+        // (brows/beard/stubble) -> eyelashes -> dense base scalp caps ->
+        // smaller outer hanging bangs / wispy layers.
+        let card_draw_key = |p: &crate::gltf::TriPrim| -> (u8, std::cmp::Reverse<usize>) {
+            let tier = match haircards::CardAtlasKind::from_material_slot(p.material.unwrap_or(0)) {
+                haircards::CardAtlasKind::Beard => 0u8,
+                haircards::CardAtlasKind::Lashes => 1u8,
+                haircards::CardAtlasKind::Scalp => 2u8,
+            };
+            (tier, std::cmp::Reverse(p.positions.len()))
+        };
+        let mut ordered_prims: Vec<crate::gltf::TriPrim> = prims
             .into_iter()
             .filter(|p| !p.positions.is_empty() && !p.indices.is_empty())
+            .collect();
+        ordered_prims.sort_by_key(&card_draw_key);
+        let groups: Vec<crate::gltf::NodeGroup> = ordered_prims
+            .into_iter()
             .map(|mut p| {
                 let kind = haircards::CardAtlasKind::from_material_slot(p.material.unwrap_or(0));
                 p.material = Some(slot_to_mat[kind.material_slot()]);
@@ -1762,8 +1777,7 @@ pub fn write_hair_cards_obj_mtl(
             normal_uri: Some(format!("textures/{}", kind.normal_uri())),
             gltf: json!({
                 "doubleSided": true,
-                "alphaMode": "MASK",
-                "alphaCutoff": kind.alpha_cutoff(),
+                "alphaMode": "BLEND",
                 "pbrMetallicRoughness": {
                     "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
                     "metallicFactor": 0.0,
@@ -1773,11 +1787,22 @@ pub fn write_hair_cards_obj_mtl(
             extras: json!({}),
         });
     }
-    let groups: Vec<crate::gltf::NodeGroup> = prims
+    let mut ordered_prims: Vec<crate::gltf::TriPrim> = prims
         .iter()
         .filter(|p| !p.positions.is_empty() && !p.indices.is_empty())
-        .map(|p| {
-            let mut pc = p.clone();
+        .cloned()
+        .collect();
+    ordered_prims.sort_by_key(|p| {
+        let tier = match haircards::CardAtlasKind::from_material_slot(p.material.unwrap_or(0)) {
+            haircards::CardAtlasKind::Beard => 0u8,
+            haircards::CardAtlasKind::Lashes => 1u8,
+            haircards::CardAtlasKind::Scalp => 2u8,
+        };
+        (tier, std::cmp::Reverse(p.positions.len()))
+    });
+    let groups: Vec<crate::gltf::NodeGroup> = ordered_prims
+        .into_iter()
+        .map(|mut pc| {
             let kind = haircards::CardAtlasKind::from_material_slot(pc.material.unwrap_or(0));
             pc.material = Some(slot_to_mat[kind.material_slot()]);
             let gname = pc.name.clone();

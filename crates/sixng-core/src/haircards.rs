@@ -699,6 +699,12 @@ struct ColSpec {
     spindle: bool,
     taper_root: bool,
     lash_fan: bool,
+    /// Soft alpha fade-in length at card roots (UV `V` fraction).
+    root_fade_len: f32,
+    /// Soft alpha fade-out length at strand tips (strand `fy` fraction).
+    tip_fade_len: f32,
+    /// Soft horizontal lateral edge feather width on each side of the column (`U` fraction).
+    edge_fade_width: f32,
     luma_lo: f32,
     luma_hi: f32,
     root_ao_floor: f32,
@@ -725,31 +731,31 @@ fn rasterize_atlas(size: u32, specs: &[ColSpec]) -> (Vec<u8>, Vec<u8>) {
         let col_x0 = ci * col_w;
 
         // Soft internal core backing ONLY when requested (`backing_alpha > 0.0`);
-        // beard/brow/stubble and eyelash atlases strictly use `0.0` so skin shows
-        // cleanly between every individual bristle/lash.
+        // sparse/mid scalp layers, beard/brow/stubble, and eyelash atlases strictly
+        // use `0.0` so underlying hair or skin shows cleanly between fine strands.
         if sp.backing_alpha > 0.0 {
             for py in 0..sz {
                 let y = (py as f32 + 0.5) / sz as f32;
-                // Keep roots completely free of solid backing so hairlines never show flat cut caps.
-                let y_fade = smoothstep(0.10, 0.28, y) * smoothstep(0.80, 0.40, y);
+                // Wide feathered vertical fade so base underlayer never shows hard root/tip caps.
+                let y_fade = smoothstep(0.12, 0.34, y) * smoothstep(0.78, 0.38, y);
                 if y_fade <= 1e-4 {
                     continue;
                 }
                 let env_hw = if sp.spindle {
                     0.34 * (std::f32::consts::PI * y).sin().max(0.0).powf(0.55)
                 } else {
-                    0.35 * (1.0 - 0.30 * y * y)
+                    0.34 * (1.0 - 0.32 * y * y)
                 };
                 if env_hw <= 0.02 {
                     continue;
                 }
-                let root_ao = sp.root_ao_floor + (1.0 - sp.root_ao_floor) * smoothstep(0.0, 0.20, y);
-                let luma = 0.80 * root_ao;
+                let root_ao = sp.root_ao_floor + (1.0 - sp.root_ao_floor) * smoothstep(0.0, 0.24, y);
+                let luma = 0.84 * root_ao;
                 let row = py * sz;
                 for lx in gutter_px..col_w.saturating_sub(gutter_px) {
                     let u = (lx as f32 + 0.5) / col_w as f32;
                     let d = ((u - 0.5).abs() / env_hw).clamp(0.0, 2.0);
-                    let x_fade = smoothstep(1.0, 0.35, d);
+                    let x_fade = smoothstep(1.0, 0.22, d);
                     let a = sp.backing_alpha * y_fade * x_fade;
                     if a <= 1e-4 {
                         continue;
@@ -807,19 +813,19 @@ fn rasterize_atlas(size: u32, specs: &[ColSpec]) -> (Vec<u8>, Vec<u8>) {
                 let y = (py as f32 + 0.5) / sz as f32;
                 let fy = ((y - y_start) / y_span).clamp(0.0, 1.0);
 
-                // Smooth root & tip alpha feathering.
+                // Smooth root & tip alpha feathering tuned for soft `alphaMode: "BLEND"`
+                // hairlines (no hard binary cutout caps or blunt rectangular ends).
                 let root_fade = if sp.lash_fan {
-                    smoothstep(0.0, 0.03, fy)
+                    smoothstep(0.0, sp.root_fade_len.max(0.03), fy)
                 } else if sp.taper_root {
-                    smoothstep(0.0, 0.14, fy) * smoothstep(0.0, 0.04, y)
+                    let rf = sp.root_fade_len.max(0.06);
+                    smoothstep(0.0, rf, fy) * smoothstep(0.0, rf * 0.75, y)
                 } else {
-                    smoothstep(0.0, 0.08, fy) * smoothstep(0.0, 0.06, y)
+                    let rf = sp.root_fade_len.max(0.06);
+                    smoothstep(0.0, rf * 0.85, fy) * smoothstep(0.0, rf * 0.65, y)
                 };
-                let tip_fade = if sp.lash_fan {
-                    smoothstep(1.0, 0.78, fy)
-                } else {
-                    smoothstep(1.0, 0.80, fy)
-                };
+                let tip_start = (1.0 - sp.tip_fade_len.clamp(0.10, 0.50)).clamp(0.45, 0.90);
+                let tip_fade = smoothstep(1.0, tip_start, fy);
                 let long_fade = root_fade * tip_fade;
                 if long_fade <= 1e-4 {
                     continue;
@@ -862,11 +868,14 @@ fn rasterize_atlas(size: u32, specs: &[ColSpec]) -> (Vec<u8>, Vec<u8>) {
                     let us = (u - cx) / hw;
                     let abs_u = us.abs();
                     let cov = smoothstep(1.0 + aa_u / hw, (1.0 - aa_u / hw).max(0.0), abs_u);
-                    // Horizontal edge fade near column boundaries to prevent card-edge seams.
-                    let edge_x = smoothstep(0.02, 0.08, u) * smoothstep(0.98, 0.92, u);
-                    // Subtle corner feathering at scalp roots so flat card caps dissolve cleanly.
-                    let root_edge = if !sp.lash_fan && y < 0.14 {
-                        smoothstep(0.04, 0.20, u) * smoothstep(0.96, 0.80, u) * (1.0 - y / 0.14) + (y / 0.14)
+                    // Wide horizontal edge feathering near column boundaries so
+                    // adjacent shingled cards dissolve seamlessly into each other.
+                    let ef = sp.edge_fade_width.clamp(0.04, 0.28);
+                    let edge_x = smoothstep(0.02, 0.02 + ef, u) * smoothstep(0.98, 0.98 - ef, u);
+                    // Extra corner feathering right at the root edge so hairlines melt softly into skin.
+                    let root_edge = if !sp.lash_fan && y < 0.12 {
+                        let t_r = y / 0.12;
+                        smoothstep(0.05, 0.24, u) * smoothstep(0.95, 0.76, u) * (1.0 - t_r) + t_r
                     } else {
                         1.0
                     };
@@ -1003,104 +1012,123 @@ fn rasterize_atlas(size: u32, specs: &[ColSpec]) -> (Vec<u8>, Vec<u8>) {
 }
 
 /// Generate a deterministic 4-column procedural **scalp hair-card** atlas at
-/// `size x size` pixels (rounded to a multiple of 4) with fine, high-density
-/// silky hair fibers and feathered roots & tips.
+/// `size x size` pixels (rounded to a multiple of 4) designed for soft
+/// feathered `alphaMode: "BLEND"` rendering: long tapered roots & tips, wide
+/// lateral edge feathering, and genuine translucent gaps between fine hair
+/// strand bundles (inner base shell -> medium lock -> wispy outer breakup ->
+/// tapered curl/bun lock).
 pub fn generate_hair_card_atlas(size: u32) -> (Vec<u8>, Vec<u8>) {
     let specs = [
-        // Col 0: Dense silky base/underlayer lock (fine fibers, feathered roots & tips)
+        // Col 0: Soft-feathered inner base/underlayer shell (fine fibers + gentle
+        // translucent core backing that anchors cleanly at the hairline and dissolves
+        // smoothly at tips and lateral edges)
         ColSpec {
-            strands: 148,
+            strands: 96,
             x_lo: 0.08,
             x_hi: 0.92,
-            w_min: 0.0065,
-            w_max: 0.0125,
+            w_min: 0.0045,
+            w_max: 0.0095,
             wave_amp: 0.013,
             wave_freq_lo: 3.5,
             wave_freq_hi: 7.5,
             y_start_min: 0.00,
-            y_start_max: 0.16,
-            y_end_min: 0.78,
+            y_start_max: 0.08,
+            y_end_min: 0.72,
             y_end_max: 0.985,
             min_len_frac: 0.64,
-            backing_alpha: 0.20,
+            backing_alpha: 0.28,
             spindle: false,
             taper_root: true,
             lash_fan: false,
-            luma_lo: 0.80,
+            root_fade_len: 0.09,
+            tip_fade_len: 0.30,
+            edge_fade_width: 0.18,
+            luma_lo: 0.82,
             luma_hi: 1.00,
-            root_ao_floor: 0.72,
+            root_ao_floor: 0.84,
             seed_salt: 0x51a7_3c01,
         },
-        // Col 1: Medium sculpted silky lock (fine distinct fibers, split feathered tips)
-        ColSpec {
-            strands: 116,
-            x_lo: 0.08,
-            x_hi: 0.92,
-            w_min: 0.0058,
-            w_max: 0.0115,
-            wave_amp: 0.019,
-            wave_freq_lo: 4.5,
-            wave_freq_hi: 9.0,
-            y_start_min: 0.00,
-            y_start_max: 0.20,
-            y_end_min: 0.66,
-            y_end_max: 0.985,
-            min_len_frac: 0.54,
-            backing_alpha: 0.06,
-            spindle: false,
-            taper_root: true,
-            lash_fan: false,
-            luma_lo: 0.80,
-            luma_hi: 1.00,
-            root_ao_floor: 0.74,
-            seed_salt: 0x51a7_3c01,
-        },
-        // Col 2: Fine wispy hairline/outer-layer breakup card (airy gaps, feathered roots)
+        // Col 1: Mid-layer sculpted airy lock (zero solid backing, ~45-55% open
+        // translucent gaps between silky fine strand bundles, long staggered tips)
         ColSpec {
             strands: 72,
             x_lo: 0.09,
             x_hi: 0.91,
-            w_min: 0.0048,
-            w_max: 0.0095,
-            wave_amp: 0.024,
-            wave_freq_lo: 5.0,
-            wave_freq_hi: 10.5,
+            w_min: 0.0040,
+            w_max: 0.0085,
+            wave_amp: 0.018,
+            wave_freq_lo: 4.5,
+            wave_freq_hi: 9.0,
             y_start_min: 0.00,
-            y_start_max: 0.18,
-            y_end_min: 0.54,
+            y_start_max: 0.14,
+            y_end_min: 0.58,
             y_end_max: 0.985,
-            min_len_frac: 0.46,
+            min_len_frac: 0.50,
             backing_alpha: 0.0,
             spindle: false,
             taper_root: true,
             lash_fan: false,
-            luma_lo: 0.80,
+            root_fade_len: 0.14,
+            tip_fade_len: 0.34,
+            edge_fade_width: 0.20,
+            luma_lo: 0.82,
             luma_hi: 1.00,
-            root_ao_floor: 0.80,
+            root_ao_floor: 0.86,
             seed_salt: 0x51a7_3c01,
         },
-        // Col 3: Tapered sleek single lock (buns / braids / ringlets / dreadlocks)
+        // Col 2: Ultra-fine wispy hairline / outer breakup card (zero backing,
+        // ~60-70% open alpha so bangs, temples, and flyaways melt into skin/hair)
         ColSpec {
-            strands: 96,
-            x_lo: 0.12,
-            x_hi: 0.88,
-            w_min: 0.0055,
-            w_max: 0.0105,
+            strands: 42,
+            x_lo: 0.10,
+            x_hi: 0.90,
+            w_min: 0.0034,
+            w_max: 0.0072,
+            wave_amp: 0.023,
+            wave_freq_lo: 5.0,
+            wave_freq_hi: 10.5,
+            y_start_min: 0.00,
+            y_start_max: 0.16,
+            y_end_min: 0.50,
+            y_end_max: 0.985,
+            min_len_frac: 0.44,
+            backing_alpha: 0.0,
+            spindle: false,
+            taper_root: true,
+            lash_fan: false,
+            root_fade_len: 0.16,
+            tip_fade_len: 0.36,
+            edge_fade_width: 0.20,
+            luma_lo: 0.82,
+            luma_hi: 1.00,
+            root_ao_floor: 0.88,
+            seed_salt: 0x51a7_3c01,
+        },
+        // Col 3: Tapered airy single lock (buns / braids / bangs / curls, whisper-soft core)
+        ColSpec {
+            strands: 68,
+            x_lo: 0.11,
+            x_hi: 0.89,
+            w_min: 0.0040,
+            w_max: 0.0082,
             wave_amp: 0.013,
             wave_freq_lo: 4.0,
             wave_freq_hi: 8.0,
             y_start_min: 0.00,
-            y_start_max: 0.14,
-            y_end_min: 0.72,
+            y_start_max: 0.10,
+            y_end_min: 0.64,
             y_end_max: 0.985,
-            min_len_frac: 0.56,
-            backing_alpha: 0.12,
+            min_len_frac: 0.54,
+            backing_alpha: 0.08,
             spindle: true,
             taper_root: true,
             lash_fan: false,
-            luma_lo: 0.80,
+            root_fade_len: 0.13,
+            tip_fade_len: 0.30,
+            edge_fade_width: 0.18,
+            luma_lo: 0.82,
             luma_hi: 1.00,
-            root_ao_floor: 0.78,
+            root_ao_floor: 0.86,
             seed_salt: 0x51a7_3c01,
         },
     ];
@@ -1131,33 +1159,40 @@ pub fn generate_beard_card_atlas(size: u32) -> (Vec<u8>, Vec<u8>) {
             spindle: false,
             taper_root: true,
             lash_fan: false,
+            root_fade_len: 0.16,
+            tip_fade_len: 0.24,
+            edge_fade_width: 0.12,
             luma_lo: 0.70,
             luma_hi: 0.96,
-            root_ao_floor: 0.80,
+            root_ao_floor: 0.82,
             seed_salt: 0x7b3d_19e5,
         },
-        // Col 1: Short beard / jaw stubble bristle sheet (even staggered fine bristles, ~70% transparent)
+        // Col 1: Short beard / jaw stubble bristle sheet (wide lateral/vertical feather so
+        // short cheek stubble cards blend seamlessly without visible rectangular patches)
         ColSpec {
-            strands: 34,
-            x_lo: 0.05,
-            x_hi: 0.95,
-            w_min: 0.0052,
-            w_max: 0.0098,
+            strands: 26,
+            x_lo: 0.12,
+            x_hi: 0.88,
+            w_min: 0.0040,
+            w_max: 0.0076,
             wave_amp: 0.010,
             wave_freq_lo: 3.5,
             wave_freq_hi: 7.5,
-            y_start_min: 0.00,
-            y_start_max: 0.52,
-            y_end_min: 0.42,
-            y_end_max: 0.98,
+            y_start_min: 0.02,
+            y_start_max: 0.48,
+            y_end_min: 0.44,
+            y_end_max: 0.96,
             min_len_frac: 0.30,
             backing_alpha: 0.0,
             spindle: false,
             taper_root: true,
             lash_fan: false,
+            root_fade_len: 0.26,
+            tip_fade_len: 0.34,
+            edge_fade_width: 0.24,
             luma_lo: 0.68,
             luma_hi: 0.95,
-            root_ao_floor: 0.82,
+            root_ao_floor: 0.86,
             seed_salt: 0x7b3d_19e5,
         },
         // Col 2: Feathered eyebrow hair strokes (crisp swept tapered hairs, zero backing)
@@ -1179,33 +1214,39 @@ pub fn generate_beard_card_atlas(size: u32) -> (Vec<u8>, Vec<u8>) {
             spindle: false,
             taper_root: true,
             lash_fan: false,
+            root_fade_len: 0.18,
+            tip_fade_len: 0.26,
+            edge_fade_width: 0.12,
             luma_lo: 0.68,
             luma_hi: 0.94,
-            root_ao_floor: 0.80,
+            root_ao_floor: 0.82,
             seed_salt: 0x7b3d_19e5,
         },
-        // Col 3: Airy wispy facial transition (~75% transparent)
+        // Col 3: Airy wispy facial transition (~80% transparent, wide radial edge dissolve)
         ColSpec {
-            strands: 19,
-            x_lo: 0.10,
-            x_hi: 0.90,
-            w_min: 0.0052,
-            w_max: 0.0098,
+            strands: 16,
+            x_lo: 0.14,
+            x_hi: 0.86,
+            w_min: 0.0038,
+            w_max: 0.0072,
             wave_amp: 0.016,
             wave_freq_lo: 4.5,
             wave_freq_hi: 9.0,
-            y_start_min: 0.02,
-            y_start_max: 0.38,
-            y_end_min: 0.52,
-            y_end_max: 0.97,
-            min_len_frac: 0.36,
+            y_start_min: 0.04,
+            y_start_max: 0.42,
+            y_end_min: 0.50,
+            y_end_max: 0.95,
+            min_len_frac: 0.34,
             backing_alpha: 0.0,
             spindle: false,
             taper_root: true,
             lash_fan: false,
+            root_fade_len: 0.28,
+            tip_fade_len: 0.36,
+            edge_fade_width: 0.24,
             luma_lo: 0.68,
             luma_hi: 0.94,
-            root_ao_floor: 0.82,
+            root_ao_floor: 0.86,
             seed_salt: 0x7b3d_19e5,
         },
     ];
@@ -1236,9 +1277,12 @@ pub fn generate_lash_card_atlas(size: u32) -> (Vec<u8>, Vec<u8>) {
             spindle: false,
             taper_root: false,
             lash_fan: true,
+            root_fade_len: 0.04,
+            tip_fade_len: 0.22,
+            edge_fade_width: 0.06,
             luma_lo: 0.66,
             luma_hi: 0.92,
-            root_ao_floor: 0.72,
+            root_ao_floor: 0.74,
             seed_salt: 0x91e4_2a73,
         },
         // Col 1: Lower / wispy lash cluster (10 finer sparser needles)
@@ -1260,9 +1304,12 @@ pub fn generate_lash_card_atlas(size: u32) -> (Vec<u8>, Vec<u8>) {
             spindle: false,
             taper_root: false,
             lash_fan: true,
+            root_fade_len: 0.04,
+            tip_fade_len: 0.22,
+            edge_fade_width: 0.06,
             luma_lo: 0.66,
             luma_hi: 0.92,
-            root_ao_floor: 0.74,
+            root_ao_floor: 0.76,
             seed_salt: 0x91e4_2a73,
         },
     ];
@@ -1630,6 +1677,15 @@ pub fn build_card_prim(
         .collect();
 
     // 2. Determine target card budget (strictly u16-safe & within tri budget).
+    //    On scalp hair, scale automatic card count proportionally to actual
+    //    stored strand count so sparse wispy/bangs layers (~1k strands) stay
+    //    cohesive (~24-36 flowing locks) instead of exploding into 150+ stacked
+    //    overlapping ribbons, while dense base scalps (~20k strands) emit ~300
+    //    clean shingled sheets.
+    let stored_strands = g.grown_strands().max(n);
+    let piece_strand_density = stored_strands as f32 / scalp_area.max(0.002);
+    let sparse_scalp = piece_kind == PieceKind::Scalp && piece_strand_density < 65_000.0;
+
     let u16_max_cards = (MAX_CARD_VERTS_U16_SAFE / (verts_per_row * kk)).max(16);
     let tri_cap = if ro.max_triangles > 0 {
         (ro.max_triangles / (tris_per_seg * (kk - 1))).max(16)
@@ -1652,7 +1708,18 @@ pub fn build_card_prim(
     } else {
         default_cap
     };
-    let target_cards = user_cap.min(tri_cap).min(u16_max_cards).max(1);
+    let scalp_proportional_cap = if piece_kind == PieceKind::Scalp {
+        let scale = if max_cards_override > DEFAULT_CARDS_PER_PIECE {
+            max_cards_override as f32 / DEFAULT_CARDS_PER_PIECE as f32
+        } else {
+            1.0
+        };
+        let base_prop = ((stored_strands as f32 / 42.0) * scale).round() as usize;
+        base_prop.clamp(26, (360.0 * scale).round() as usize).min(user_cap)
+    } else {
+        user_cap
+    };
+    let target_cards = scalp_proportional_cap.min(tri_cap).min(u16_max_cards).max(1);
 
     // 3. Budget-aware farthest-point merging with tip-direction coherence (`dot > 0.5`).
     if clusters.len() > target_cards {
@@ -1774,7 +1841,7 @@ pub fn build_card_prim(
                     }
                 }
                 let rms = (sum_r2 * inv).sqrt();
-                if rms > 0.009 && best_l2 > 1e-8 {
+                if rms > 0.014 && best_l2 > 1e-8 {
                     candidates.push((ci, rms, mean_mid, best_v.normalize()));
                 }
             }
@@ -1843,6 +1910,36 @@ pub fn build_card_prim(
         );
     }
 
+    // Sort cards inner-to-outer by mean radial distance from `centroid` so
+    // soft-feathered `alphaMode: "BLEND"` draws inner base-cap cards first and
+    // outer wispy flyaway cards cleanly on top (consistent back-to-front draw
+    // order from every exterior camera angle while the opaque skull Z-buffers
+    // the far side of the head).
+    {
+        let mut rad_key: Vec<(usize, f32)> = clusters
+            .iter()
+            .enumerate()
+            .map(|(ci, members)| {
+                let mut sum_r = 0.0f32;
+                let mut cnt = 0usize;
+                for &s in members {
+                    let base = s * kk;
+                    sum_r += (pts[base] - centroid).length();
+                    sum_r += (pts[base + kk / 2] - centroid).length();
+                    sum_r += (pts[base + kk - 1] - centroid).length();
+                    cnt += 3;
+                }
+                (ci, sum_r / cnt.max(1) as f32)
+            })
+            .collect();
+        rad_key.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let mut old: Vec<Option<Vec<usize>>> = clusters.into_iter().map(Some).collect();
+        clusters = rad_key
+            .into_iter()
+            .map(|(ci, _)| old[ci].take().unwrap())
+            .collect();
+    }
+
     // Median cluster size for atlas column density classification.
     let mut counts: Vec<usize> = clusters.iter().map(Vec::len).collect();
     counts.sort_unstable();
@@ -1853,14 +1950,13 @@ pub fn build_card_prim(
         PieceKind::Brows => 0.36,
         PieceKind::ShortStubble => 0.52,
         PieceKind::FullBeard => 0.44,
-        PieceKind::Scalp => 0.52,
+        PieceKind::Scalp => 0.58,
     };
     let spacing_floor_raw = if piece_kind == PieceKind::Scalp {
         // Density-aware width floor: dense base scalp coats (~110k+ strands/m^2)
-        // keep shingled coverage while sparse hairline/wispy breakup layers
-        // (~5k-30k strands/m^2) stay slender instead of inflating into 20 mm boards.
-        let strand_density = n as f32 / scalp_area.max(0.002);
-        let density_scale = (strand_density / 110_000.0).sqrt().clamp(0.28, 0.85);
+        // use wide soft-feathered shingled sheets while sparse hairline/wispy
+        // breakup layers stay delicate and translucent.
+        let density_scale = (piece_strand_density / 110_000.0).sqrt().clamp(0.32, 0.92);
         (scalp_area / num_cards as f32).sqrt() * spacing_factor * density_scale
     } else {
         (scalp_area / num_cards as f32).sqrt() * spacing_factor
@@ -2081,6 +2177,14 @@ pub fn build_card_prim(
             }
             let smooth_spine = resample_catmull_rom(&raw_spine, kk);
             spine.copy_from_slice(&smooth_spine);
+            // One light Laplacian pass on interior control points removes single-ring
+            // collider kinks on long hanging bangs while pinning root and tip positions.
+            if kk >= 5 {
+                let prev = spine.clone();
+                for j in 1..kk - 1 {
+                    spine[j] = prev[j - 1] * 0.20 + prev[j] * 0.60 + prev[j + 1] * 0.20;
+                }
+            }
         } else {
             for j in 0..kk {
                 let mut sum = Vec3::ZERO;
@@ -2180,17 +2284,22 @@ pub fn build_card_prim(
             sd = sd.normalize();
             // On curved scalp buns & crowns, gently steer the parallel-transported
             // width axis back toward the local outward radial tangent plane so cards
-            // never roll edge-on around tight bends.
+            // never roll edge-on around tight bends (using unit radial direction so
+            // hanging bangs never snap abruptly at an arbitrary radius threshold).
             if arched {
-                let rad_j = spine[j] - centroid;
-                let n_rad = rad_j - d * rad_j.dot(d);
-                if n_rad.length_squared() > 0.04 {
-                    let sd_target = d.cross(n_rad.normalize()).normalize_or(sd);
-                    if sd_target.dot(sd) > -0.15 {
-                        let mixed = sd * 0.60 + sd_target * 0.40;
-                        let proj = mixed - d * mixed.dot(d);
-                        if proj.length_squared() > 1e-8 {
-                            sd = proj.normalize();
+                let rad_v = spine[j] - centroid;
+                let rad_len = rad_v.length();
+                if rad_len > 0.03 {
+                    let rad_dir = rad_v / rad_len;
+                    let n_rad = rad_dir - d * rad_dir.dot(d);
+                    if n_rad.length_squared() > 0.16 {
+                        let sd_target = d.cross(n_rad.normalize()).normalize_or(sd);
+                        if sd_target.dot(sd) > 0.35 {
+                            let mixed = sd * 0.80 + sd_target * 0.20;
+                            let proj = mixed - d * mixed.dot(d);
+                            if proj.length_squared() > 1e-8 {
+                                sd = proj.normalize();
+                            }
                         }
                     }
                 }
@@ -2206,8 +2315,15 @@ pub fn build_card_prim(
             }
         }
 
-        // Aspect-ratio-safe per-row card half-width by piece kind so short lashes,
-        // brows, stubble, and wispy scalp layers stay slender rather than wide planks.
+        let shell_rank = if num_cards > 1 {
+            ci as f32 / (num_cards - 1) as f32
+        } else {
+            0.0
+        };
+        // Aspect-ratio-safe per-row card half-width by piece kind: dense scalp
+        // base locks use wider soft-feathered shingled sheets (whose 20% lateral
+        // alpha feather melts card seams) while sparse wispy/hairline layers and
+        // facial hair stay delicate and slender.
         let (min_hw, max_hw) = match piece_kind {
             PieceKind::Lashes => (
                 (strand_len * 0.08).clamp(0.00035, 0.0012),
@@ -2218,16 +2334,20 @@ pub fn build_card_prim(
                 (strand_len * 0.26).clamp(0.0014, 0.0038),
             ),
             PieceKind::ShortStubble => (
-                (strand_len * 0.25).clamp(0.0012, 0.0024),
-                (strand_len * 0.65).clamp(0.0024, 0.0044),
+                (strand_len * 0.20).clamp(0.0010, 0.0018),
+                (strand_len * 0.50).clamp(0.0018, 0.0032),
             ),
             PieceKind::FullBeard => (
                 (strand_len * 0.07).clamp(0.0009, 0.0035),
                 (strand_len * 0.28).clamp(0.0020, 0.0090),
             ),
+            PieceKind::Scalp if sparse_scalp => (
+                (strand_len * 0.028).clamp(0.0012, 0.0034),
+                (strand_len * 0.10).clamp(0.0032, 0.0058),
+            ),
             PieceKind::Scalp => (
-                (strand_len * 0.032).clamp(0.0012, 0.0038),
-                (strand_len * 0.14).clamp(0.0035, 0.0095),
+                (strand_len * 0.042).clamp(0.0024, 0.0055),
+                (strand_len * 0.18).clamp(0.0055, 0.0130),
             ),
         };
         let min_hw = min_hw.min(max_hw);
@@ -2311,11 +2431,32 @@ pub fn build_card_prim(
                 }
             }
             PieceKind::Scalp => {
-                if g.clump_type == 1 && members.len() as f32 <= median_members * 1.1 {
-                    3
-                } else if members.len() as f32 >= median_members * 1.35 {
+                // Density- and shell-rank-aware 3-layer atlas assignment:
+                // - Sparse wispy / bangs / hairline layers (`sparse_scalp`) NEVER
+                //   receive the dense backed base-cap column (Col 0); they route
+                //   exclusively to zero-backing airy columns (Col 1 / Col 2).
+                // - Dense base scalps stratify inner base cap (Col 0) -> mid airy
+                //   locks (Col 1 or tapered Col 3 on Mode-16 buns/braids) -> outer
+                //   wispy silhouette breakup (Col 2).
+                if sparse_scalp {
+                    if shell_rank >= 0.40 || members.len() as f32 <= median_members * 0.85 {
+                        2
+                    } else if g.clump_type == 1 && (h & 3) == 0 {
+                        3
+                    } else {
+                        1
+                    }
+                } else if g.clump_type == 1 {
+                    if shell_rank < 0.35 {
+                        if (h & 3) == 0 { 0 } else { 3 }
+                    } else if shell_rank >= 0.82 {
+                        2
+                    } else {
+                        3
+                    }
+                } else if shell_rank < 0.45 {
                     if (h & 7) == 0 { 1 } else { 0 }
-                } else if members.len() as f32 <= median_members * 0.65 {
+                } else if shell_rank >= 0.78 {
                     if (h & 7) == 0 { 1 } else { 2 }
                 } else {
                     match h & 7 {
@@ -2348,11 +2489,19 @@ pub fn build_card_prim(
         let base_v = positions.len() as u32;
         for j in 0..kk {
             let t = j as f32 / (kk - 1) as f32;
-            let p = spine[j];
             let d = dirs[j];
             let sd = sides[j];
             let nr = nrms[j];
             let hw = hw_row[j];
+            // Subtle inner-to-outer radial shell stratification (+0..0.8 mm) on
+            // scalp cards prevents neighboring sheets from Z-intersecting while
+            // keeping roots anchored flush on the scalp.
+            let shell_lift = if arched {
+                shell_rank * 0.0008 * if j == 0 { 0.25 } else { 1.0 }
+            } else {
+                0.0
+            };
+            let p = spine[j] + nr * shell_lift;
 
             let mut p_l = p - sd * hw;
             let mut p_r = p + sd * hw;
@@ -2379,7 +2528,7 @@ pub fn build_card_prim(
 
             if arched {
                 let root_arch_fade = if j == 0 { 0.45 } else { 1.0 };
-                let mut p_m = p + nr * (hw * 0.22 * root_arch_fade);
+                let mut p_m = p + nr * (hw * 0.12 * root_arch_fade);
                 n_l = blend_dome_normal(n_l, p_l, d);
                 let mut n_m = blend_dome_normal(nr, p_m, d);
                 n_r = blend_dome_normal(n_r, p_r, d);
@@ -2748,7 +2897,8 @@ mod tests {
             let (doc, bin) = glb_parts(&glb).expect("valid cards GLB");
             assert_eq!(doc["materials"].as_array().unwrap().len(), 1);
             assert_eq!(doc["materials"][0]["name"], "hair_cards");
-            assert_eq!(doc["materials"][0]["alphaMode"], "MASK");
+            assert_eq!(doc["materials"][0]["alphaMode"], "BLEND");
+            assert!(doc["materials"][0].get("alphaCutoff").is_none());
             assert_eq!(doc["images"].as_array().unwrap().len(), 2);
             for img in doc["images"].as_array().unwrap() {
                 let bv = &doc["bufferViews"][img["bufferView"].as_u64().unwrap() as usize];
@@ -3362,5 +3512,85 @@ mod tests {
             "dark residual R={} expected ~{expected_dark_r:.1}",
             t_dark[0]
         );
+    }
+
+    #[test]
+    fn sparse_bangs_cap_avoids_overstacking_uses_airy_columns_and_sorts_inner_to_outer() {
+        // Simulate a sparse ~1,080-strand bangs layer with 90 guides (matching
+        // wispy side bangs) exported with GUI default `--hair-max 900`: must
+        // coalesce into 12..36 airy zero-backing locks (never 90+ stacked opaque
+        // cards), route strictly away from backed Col 0, and order inner-to-outer.
+        let mut g = synthetic_groom_len(1, 90, 10, 0.16, 0, 12, 1);
+        for c in &mut g.corners {
+            c[0] = 12;
+        }
+        let skel = vec![crate::gltf::Joint {
+            name: "SKEL_Head".into(),
+            parent: None,
+            bind: Mat4::IDENTITY.to_cols_array(),
+            pose: None,
+        }];
+        let fb = vec!["SKEL_Head".to_string()];
+        let ro = RibbonOptions {
+            half_width_m: None,
+            style: HairMeshStyle::Cards,
+            max_triangles: 0,
+            skeleton: &skel,
+            fallback_bones: &fb,
+            skeleton_has_pose: false,
+        };
+        let opts = Options { density: 0.5, max_strands: 900, points: 10, guides: false, settle: false };
+        let (_, rp_opt, sum) = piece_with_ribbons(&g, "hair_bangs", &opts, None, None, None, None, None, None, None, Some(&ro), json!({"slot": "hair"}));
+        let rp = rp_opt.unwrap();
+        let cards = sum["cards"].as_u64().unwrap() as usize;
+        assert!(
+            cards >= 12 && cards <= 36,
+            "sparse bangs layer should coalesce into 12..36 flowing locks, got {cards}"
+        );
+        // Sparse scalp layers must never assign cards to backed Col 0 (`u < 0.25`).
+        let col0_verts = rp.uvs[0].iter().filter(|uv| uv[0] < 0.25).count();
+        assert_eq!(col0_verts, 0, "sparse scalp layer must not use backed Col 0 ({col0_verts} verts)");
+
+        // Verify inner-to-outer radial ordering on a multi-shell dense scalp groom.
+        let g_dense = synthetic_groom_len(0, 40, 10, 0.14, 15, 25, 2);
+        let (_, rp_dense, sum_d) = piece_with_ribbons(&g_dense, "hair_dense_shell", &opts, None, None, None, None, None, None, None, Some(&ro), json!({"slot": "hair"}));
+        let rp_dense = rp_dense.unwrap();
+        let dcards = sum_d["cards"].as_u64().unwrap() as usize;
+        assert!(dcards >= 10);
+        let center: Vec3 = rp_dense.positions.iter().map(|p| Vec3::from_array(*p)).sum::<Vec3>()
+            / rp_dense.positions.len() as f32;
+        let card_rad = |c: usize| -> f32 {
+            let slice = &rp_dense.positions[c * 30..(c + 1) * 30];
+            slice.iter().map(|p| (Vec3::from_array(*p) - center).length()).sum::<f32>() / slice.len() as f32
+        };
+        let inner_mean: f32 = (0..(dcards / 3)).map(card_rad).sum::<f32>() / (dcards / 3) as f32;
+        let outer_mean: f32 = ((dcards * 2 / 3)..dcards).map(card_rad).sum::<f32>() / (dcards - dcards * 2 / 3) as f32;
+        assert!(
+            outer_mean >= inner_mean,
+            "expected inner-to-outer radial card sort: inner={inner_mean:.5} outer={outer_mean:.5}"
+        );
+
+        // Verify glTF draw order puts skin-flush facial hair (brows/lashes)
+        // before dense scalp base before smaller outer hanging bangs so real-time
+        // BLEND viewers (e.g. Blender EEVEE) never bleed brows/lashes through bangs.
+        let g_brows = synthetic_groom_len(0, 14, 4, 0.010, 4, 6, 1);
+        let g_lashes = synthetic_groom_len(1, 14, 3, 0.0045, 0, 6, 1);
+        let (_, rp_brows, _) = piece_with_ribbons(&g_brows, "brows_piece", &opts, None, None, None, None, None, None, None, Some(&ro), json!({"slot": "brows"}));
+        let (_, rp_lashes, _) = piece_with_ribbons(&g_lashes, "lashes_piece", &opts, None, None, None, None, None, None, None, Some(&ro), json!({"slot": "lashes"}));
+        let glb = ribbons_glb_with_style(
+            "blend_order",
+            vec![rp, rp_dense, rp_lashes.unwrap(), rp_brows.unwrap()],
+            &skel,
+            HairMeshStyle::Cards,
+            json!({}),
+        );
+        let (doc, _) = glb_parts(&glb).expect("valid GLB");
+        let mesh_names: Vec<&str> = doc["meshes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(mesh_names, vec!["brows_piece", "lashes_piece", "hair_dense_shell", "hair_bangs"]);
     }
 }
